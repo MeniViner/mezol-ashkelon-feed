@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 from datetime import datetime, timezone
 import gzip
+from collector_payload import bounded_gzip
 import hashlib
 import json
 import os
@@ -226,7 +227,7 @@ def build(output=Path('site'), *, run_id=None, only=None, slot=None, read=None, 
             collection_start = monotonic()
             problems, observations, attempts = refresh_catalog(bundle, only, wait, collect)
             collection_seconds = monotonic()-collection_start
-            data = gzip.decompress(bundle.read_bytes())
+            data = bounded_gzip(bundle.read_bytes())
             stores = validate_catalog(data, previous)
             national_start = monotonic()
             if only is None:

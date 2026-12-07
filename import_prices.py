@@ -9,7 +9,7 @@ import os
 from zipfile import BadZipFile
 from carrefour_archive import archived_files
 from collector_http import SafeClient, Budget, public_url
-from collector_payload import unpack
+from collector_payload import bounded_gzip, unpack
 from collector_contract import observation, success, failure, fingerprint
 import re
 import time
@@ -192,7 +192,7 @@ def price_rows(chain, number, url, sub_chain=None, binding=None, observed=None):
 def publish(target=TARGET, *, only=None):
     target.parent.mkdir(parents=True, exist_ok=True)
     shufersal_source.HTTP = HTTP  # one request budget for listings and files
-    previous = json.loads(gzip.decompress(target.read_bytes())) if target.exists() else {'stores': [], 'rows': []}
+    previous = json.loads(bounded_gzip(target.read_bytes())) if target.exists() else {'stores': [], 'rows': []}
     old = {s['id']: s for s in previous['stores']}
     by_branch = {sid: {} for sid in old}
     by_weight = {sid: {} for sid in old}
