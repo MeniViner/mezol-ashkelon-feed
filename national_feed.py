@@ -1,12 +1,13 @@
 """Publish a national branch directory and an emergency basket of public shelf prices."""
 import json
 import re
-import time
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from collector_http import SafeClient, Budget, SourceError
+from collector_contract import observation, success, failure
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 
 SOURCE = "https://www.over.org.il/api/prices/"
@@ -21,27 +22,48 @@ CODES = """7290004131074 7290004127329 7290000048185 7290116932033 7290004125776
 7290000048307""".split()
 
 
+HOSTS = {'www.over.org.il', 'api.priceil.dev', 'meniviner.github.io'}
+HTTP = SafeClient(HOSTS, Budget(requests=160, per_domain=130, bytes_limit=30_000_000,
+                               domain_limits={'api.priceil.dev': 12}), timeout=15)
+
+
 def get(url):
-    for attempt in range(3):
-        try:
-            req = Request(url, headers={"User-Agent": "MeZol-national-price-import/1.0"})
-            with urlopen(req, timeout=50) as response:
-                return json.load(response)
-        except (OSError, ValueError) as error:
-            if attempt == 2:
-                raise
-            time.sleep(5 if getattr(error, "code", None) != 429 else 62)
+    return HTTP.get(url).raise_for_status().json()
+
+
+def valid_quote(price, date, source):
+    date = str(date or '')[:10]
+    try:
+        parsed = datetime.strptime(date, '%Y-%m-%d').date()
+        amount = Decimal(str(price))
+        if not amount.is_finite() or not 0 < amount <= 1_000_000 or date > DAY:
+            return None
+        cents = int((amount*100).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
+        return [cents, date, source] if cents > 0 else None
+    except (ValueError, InvalidOperation):
+        return None
+
+
+def accept_quote(backup, sid, code, quote):
+    if not quote: return
+    previous = backup[sid].get(code)
+    # Legacy quotes contain only a calendar date. Equal dates cannot establish
+    # which intraday observation is newer, so preserve the existing quote.
+    if not previous or quote[1] > previous[1]:
+        backup[sid][code] = quote
 
 
 def pages(table, **params):
     offset = 0
-    while True:
+    for _ in range(40):
         query = urlencode(dict(limit=1000, offset=offset, **params))
         page = get(SOURCE + "table/" + table + "?" + query)
         yield from page["rows"]
         if not page["has_more"] or not page["rows"]:
             break
         offset += len(page["rows"])
+    else:
+        raise SourceError("pagination_budget", table)
 
 
 def key(row):
@@ -53,7 +75,9 @@ def text(value):
 
 
 def write(path, data):
-    path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
+    temporary.replace(path)
 
 
 def build_directory(out):
@@ -97,64 +121,108 @@ def build_directory(out):
     return directory
 
 
-def build(out):
+def build(out, *, previous_directory=None, previous_backup=None):
     out.mkdir(exist_ok=True, parents=True)
-    directory = build_directory(out)
-    backup = defaultdict(dict)
-    products = {}
-    for code in CODES:
-        for row in pages("prices_market", item_code=code, order="chain,sub_chain_id,store_id",
-                         columns="chain,sub_chain_id,store_id,item_code,item_name,item_price,as_of,is_weighted"):
-            sid = key(row)
-            if str(row["item_code"]) != code or sid not in directory or str(row["is_weighted"]).lower() not in ("0","false"):
-                continue
-            date = str(row["as_of"] or "")[:10]
-            cents = round(float(row["item_price"] or 0)*100)
-            if cents > 0 and date:
-                products[code] = row["item_name"]
-                backup[sid][code] = [cents, date, "over"]
+    observations = []
+    if previous_directory is None and (out/'national-directory.json').exists():
+        previous_directory = json.loads((out/'national-directory.json').read_bytes())
+    try:
+        directory = build_directory(out)
+        if previous_directory and len(directory) < .95*len(previous_directory['stores']):
+            raise ValueError('Large directory coverage drop')
+        if previous_directory and previous_directory['day'] > DAY:
+            raise ValueError('Directory date would regress')
+        directory_state = 'refreshed'
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        row = observation('national', 'over', SOURCE)
+        failure(row, 'listing', exc)
+        observations.append(row)
+        existing = previous_directory
+        if existing is None and not (out/'national-directory.json').exists():
+            existing = get(PAGES+'national-directory.json')
+        if not existing or not existing.get('day') or not existing.get('stores'):
+            raise ValueError('No usable prior national directory') from exc
+        directory = existing['stores']
+        directory_state = 'retained'
+        write(out/'national-directory.json', existing)
+    try:
+        if previous_backup is not None:
+            previous = previous_backup
+        elif (out/'national-backup.json').exists():
+            previous = json.loads((out/'national-backup.json').read_text())
+        else:
+            previous = get(PAGES+'national-backup.json')
+    except SourceError as exc:
+        if exc.status != 404: raise
+        previous = {}
+    backup = defaultdict(dict, {sid: dict(quotes) for sid, quotes in previous.get('stores', {}).items() if sid in directory})
+    products = dict(previous.get('products', {}))
+    prior_quotes = sum(len(v) for v in backup.values())
+    row = observation('national', 'over', SOURCE)
+    try:
+        for code in CODES:
+            for item in pages('prices_market', item_code=code, order='chain,sub_chain_id,store_id',
+                              columns='chain,sub_chain_id,store_id,item_code,item_name,item_price,as_of,is_weighted'):
+                sid = key(item)
+                if str(item['item_code']) != code or sid not in directory or str(item['is_weighted']).lower() not in ('0','false'):
+                    continue
+                quote = valid_quote(item['item_price'], item['as_of'], 'over')
+                if quote:
+                    products[code] = item['item_name']
+                    accept_quote(backup, sid, code, quote)
+        success(row, 'listing')
+    except (OSError, ValueError, KeyError) as exc:
+        failure(row, 'listing', exc)
+    observations.append(row)
     # PriceIL is a separate supplier. Map its private numeric IDs via official
     # chain/store numbers AND an identical nonempty street address.
     by_address = defaultdict(list)
     for sid, store in directory.items():
         if store[7] and text(store[2]) and sid.split("|")[2].isdigit():
             by_address[(store[7], int(sid.split("|")[2]), text(store[2]))].append(sid)
-    priceil_ids = {}
     def priceil(path):
-        time.sleep(3.2)  # anonymous public allowance is 20 requests per minute
         return get("https://api.priceil.dev" + path)["data"]
     try:
-        page = 1
-        while True:
-            data = priceil("/stores?" + urlencode(dict(page=page, limit=100)))
-            for store in data["items"]:
-                if not str(store.get("storeId")).isdigit():
-                    continue
-                matches = by_address.get((str(store.get("chainId")), int(store["storeId"]), text(store["address"])), [])
-                if len(matches) == 1:
-                    priceil_ids[store["id"]] = matches[0]
-            if page * data["limit"] >= data["total"] or not data["items"]:
-                break
-            page += 1
-        for code in CODES:
-            data = priceil("/products/" + code + "/prices")
-            if str((data.get("product") or {}).get("itemCode")) != code:
+        # Inspect a small fixed public basket; resolve only stores actually returned.
+        # At most 3 products + 8 store lookups, under the 12-request run budget.
+        row = observation('national', 'priceil', 'https://api.priceil.dev')
+        resolved = {}
+        for code in CODES[:3]:
+            data = priceil('/products/' + code + '/prices')
+            product = data.get('product') or {}
+            if str(product.get('itemCode')) != code or product.get('isWeighted') is not False:
                 continue
-            for row in data["prices"]:
-                sid = priceil_ids.get(row.get("storeId"))
-                date = str(row.get("priceUpdateDate") or "")[:10]
-                if not sid or code in backup[sid] or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+            for item in data['prices']:
+                quote = valid_quote(item.get('price'), item.get('priceUpdateDate'), 'priceil')
+                if not quote or (datetime.fromisoformat(DAY)-datetime.fromisoformat(quote[1])).days > 7:
                     continue
-                cents = round(float(row["price"] or 0)*100)
-                if cents > 0:
-                    products.setdefault(code, data["product"]["itemName"])
-                    backup[sid][code] = [cents, date, "priceil"]
+                store_id = item.get('storeId')
+                if not isinstance(store_id, int): continue
+                if store_id not in resolved:
+                    if len(resolved) >= 8: continue
+                    store = priceil('/stores/' + str(store_id))
+                    matches = by_address.get((str(store.get('chainId')), int(store.get('storeId') or -1), text(store.get('address'))), [])
+                    resolved[store_id] = matches[0] if len(matches) == 1 else None
+                sid = resolved[store_id]
+                if sid:
+                    products.setdefault(code, product['itemName'])
+                    accept_quote(backup, sid, code, quote)
+        success(row, 'listing', resolvedStores=sum(bool(v) for v in resolved.values()))
     except (OSError, ValueError, KeyError) as error:
+        failure(row, 'listing', error)
         print("PriceIL temporarily unavailable:", type(error).__name__, flush=True)
+    observations.append(row)
+    write(out/'national-observations.json', {'schemaVersion':1, 'observations':observations,
+          'requestsByDomain':dict(HTTP.budget.requests), 'transferredBytes':HTTP.budget.bytes})
     if not products or not backup:
         raise RuntimeError("Empty national backup")
-    write(out / "national-backup.json", {"day": DAY, "products": products, "stores": backup})
-    print("Backup:",len(products),"products;",len(backup),"branches;",sum(len(b) for b in backup.values()),"quotes",flush=True)
+    changed = any(quotes != previous.get('stores', {}).get(sid) for sid, quotes in backup.items())
+    if not changed and prior_quotes and previous.get('day') and backup.keys() == previous['stores'].keys():
+        write(out / 'national-backup.json', previous)
+    else:
+        write(out / 'national-backup.json', {'day': max(DAY, previous.get('day', '')), 'products': products, 'stores': backup})
+    return {'directory': directory_state, 'backup': 'updated' if changed else 'retained',
+            'observations': observations}
 
 
 if __name__ == "__main__":
