@@ -139,6 +139,7 @@ def price_rows(chain, number, url, sub_chain=None, binding=None, observed=None):
     if observed is not None:
         success(observed, 'download', bytes=len(data))
         observed['rawSha256'] = fingerprint(data)
+        observed['fetchedAt'] = datetime.now(TZ).isoformat()
         observed['_stage'] = 'decompression'
     raw = unpack(data)
     if observed is not None:
@@ -182,11 +183,13 @@ def price_rows(chain, number, url, sub_chain=None, binding=None, observed=None):
                       int((price * 100).quantize(Decimal('1'), rounding=ROUND_HALF_UP)), field('PriceUpdateTime')[:10]]
     if not items:
         raise ValueError('Empty full price file')
-    if observed is not None: success(observed, 'identity', storeId=number, rows=len(items)+len(weights))
+    if observed is not None:
+        success(observed, 'identity', storeId=number, gln=chain, rows=len(items)+len(weights))
+        observed['completedAt'] = datetime.now(TZ).isoformat()
     return items, weights
 
 
-def publish(target=TARGET):
+def publish(target=TARGET, *, only=None):
     target.parent.mkdir(parents=True, exist_ok=True)
     shufersal_source.HTTP = HTTP  # one request budget for listings and files
     previous = json.loads(gzip.decompress(target.read_bytes())) if target.exists() else {'stores': [], 'rows': []}
@@ -205,7 +208,10 @@ def publish(target=TARGET):
     errors = (URLError, OSError, TimeoutError, EOFError, ValueError, TypeError, KeyError, IndexError, BadZipFile, ET.ParseError)
     def retain(branch, reason):
         sid = branch['id']
-        store = {**old.get(sid, {}), **branch, 'checkedAt': checked}
+        prior = old.get(sid, {})
+        if prior.get('subChainId') != branch.get('subChainId'):
+            prior = {}
+        store = {**prior, **branch, 'checkedAt': checked}
         if store.get('verifiedAt'):
             store['refreshWarning'] = reason
         else:
@@ -215,6 +221,9 @@ def publish(target=TARGET):
     archive_handles = []
     for chain, directory in [(CHAIN, shufersal_directory), (CARREFOUR, carrefour_directory)]:
         parent = 'שופרסל' if chain == CHAIN else 'קרפור'
+        if only is not None and chain not in only:
+            stores.update((sid, store) for sid, store in old.items() if store['parent'] == parent)
+            continue
         source = 'retailer'
         try:
             try:
@@ -230,6 +239,9 @@ def publish(target=TARGET):
                 source = 'over.org.il'
             branches = branch_directory(chain, root)
         except errors as exc:
+            row = observation(chain, source)
+            failure(row, 'listing', exc)
+            observations.append(row)
             problems.append(f'{parent} directory ({type(exc).__name__})')
             for branch in old.values():
                 if branch['parent'] == parent:
@@ -244,6 +256,7 @@ def publish(target=TARGET):
             sid = branch['id']
             prior = old.get(sid, {})
             observed = observation(chain, source, BASE if chain == CARREFOUR else PORTAL)
+            observed['storeId'] = sid
             observed['_stage'] = 'listing'
             try:
                 filename, url = retry(locate, number)
@@ -258,6 +271,7 @@ def publish(target=TARGET):
                     raise ValueError('Older full file')
                 if prior.get('file') != filename or prior.get('retrievedFrom') != source or not by_branch.get(sid) or 'weightCount' not in prior:
                     by_branch[sid], by_weight[sid] = price_rows(chain, number, url, branch.get('subChainId'), branch.get('identityBinding'), observed)
+                observed['decision'] = 'accepted' if observed.get('rawSha256') else 'retained'
                 stores[sid] = {**branch, 'verifiedAt': stamp, 'file': filename,
                                'productCount': len(by_branch[sid]), 'weightCount': len(by_weight[sid]), 'checkedAt': checked, 'retrievedFrom': source,
                                'sourceEffectiveAt': stamp, 'observedAt':checked, 'identityStatus':'verified',
