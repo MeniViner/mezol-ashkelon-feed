@@ -1,7 +1,9 @@
 import html
 import re
 from urllib.parse import urlsplit
-from urllib.request import urlopen
+from collector_http import SafeClient, Budget
+
+HTTP = SafeClient({"prices.shufersal.co.il", "pricesprodpublic.blob.core.windows.net"}, Budget(requests=50))
 from zoneinfo import ZoneInfo
 
 PORTAL = 'https://prices.shufersal.co.il/FileObject/UpdateCategory'
@@ -10,8 +12,7 @@ TZ = ZoneInfo('Asia/Jerusalem')
 
 
 def latest_file(store):
-    with urlopen(f'{PORTAL}?catID=2&storeId={store}', timeout=30) as response:
-        page = response.read().decode('utf-8-sig')
+    page = HTTP.get(PORTAL, params={'catID':2, 'storeId':store}).raise_for_status().text
     candidates = {}
     for link in re.findall(r'href="([^"]+)"', page):
         link = html.unescape(link)
