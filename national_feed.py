@@ -22,9 +22,9 @@ CODES = """7290004131074 7290004127329 7290000048185 7290116932033 7290004125776
 7290000048307""".split()
 
 
-HTTP = SafeClient({'www.over.org.il', 'api.priceil.dev', 'meniviner.github.io'},
-                  Budget(requests=160, per_domain=130, bytes_limit=30_000_000,
-                         domain_limits={'api.priceil.dev': 12}), timeout=15)
+HOSTS = {'www.over.org.il', 'api.priceil.dev', 'meniviner.github.io'}
+HTTP = SafeClient(HOSTS, Budget(requests=160, per_domain=130, bytes_limit=30_000_000,
+                               domain_limits={'api.priceil.dev': 12}), timeout=15)
 
 
 def get(url):
@@ -121,25 +121,43 @@ def build_directory(out):
     return directory
 
 
-def build(out):
+def build(out, *, previous_directory=None, previous_backup=None):
     out.mkdir(exist_ok=True, parents=True)
     observations = []
+    if previous_directory is None and (out/'national-directory.json').exists():
+        previous_directory = json.loads((out/'national-directory.json').read_bytes())
     try:
         directory = build_directory(out)
+        if previous_directory and len(directory) < .95*len(previous_directory['stores']):
+            raise ValueError('Large directory coverage drop')
+        if previous_directory and previous_directory['day'] > DAY:
+            raise ValueError('Directory date would regress')
+        directory_state = 'refreshed'
     except (OSError, ValueError, KeyError, RuntimeError) as exc:
         row = observation('national', 'over', SOURCE)
         failure(row, 'listing', exc)
         observations.append(row)
-        existing = json.loads((out/'national-directory.json').read_text()) if (out/'national-directory.json').exists() else get(PAGES+'national-directory.json')
+        existing = previous_directory
+        if existing is None and not (out/'national-directory.json').exists():
+            existing = get(PAGES+'national-directory.json')
+        if not existing or not existing.get('day') or not existing.get('stores'):
+            raise ValueError('No usable prior national directory') from exc
         directory = existing['stores']
+        directory_state = 'retained'
         write(out/'national-directory.json', existing)
     try:
-        previous = json.loads((out/'national-backup.json').read_text()) if (out/'national-backup.json').exists() else get(PAGES+'national-backup.json')
+        if previous_backup is not None:
+            previous = previous_backup
+        elif (out/'national-backup.json').exists():
+            previous = json.loads((out/'national-backup.json').read_text())
+        else:
+            previous = get(PAGES+'national-backup.json')
     except SourceError as exc:
         if exc.status != 404: raise
         previous = {}
     backup = defaultdict(dict, {sid: dict(quotes) for sid, quotes in previous.get('stores', {}).items() if sid in directory})
     products = dict(previous.get('products', {}))
+    prior_quotes = sum(len(v) for v in backup.values())
     row = observation('national', 'over', SOURCE)
     try:
         for code in CODES:
@@ -198,8 +216,13 @@ def build(out):
           'requestsByDomain':dict(HTTP.budget.requests), 'transferredBytes':HTTP.budget.bytes})
     if not products or not backup:
         raise RuntimeError("Empty national backup")
-    write(out / "national-backup.json", {"day": DAY, "products": products, "stores": backup})
-    print("Backup:",len(products),"products;",len(backup),"branches;",sum(len(b) for b in backup.values()),"quotes",flush=True)
+    changed = any(quotes != previous.get('stores', {}).get(sid) for sid, quotes in backup.items())
+    if not changed and prior_quotes and previous.get('day') and backup.keys() == previous['stores'].keys():
+        write(out / 'national-backup.json', previous)
+    else:
+        write(out / 'national-backup.json', {'day': max(DAY, previous.get('day', '')), 'products': products, 'stores': backup})
+    return {'directory': directory_state, 'backup': 'updated' if changed else 'retained',
+            'observations': observations}
 
 
 if __name__ == "__main__":

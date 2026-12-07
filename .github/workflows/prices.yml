@@ -1,71 +1,93 @@
 name: Ashkelon price refresh
 on:
-  schedule:
-    - cron: '17 9 * * *'
-      timezone: Asia/Jerusalem
+  # Re-enable only after the shadow evaluation and release approval.
+  # schedule:
+  #   - cron: '17 9 * * *'
+  #     timezone: Asia/Jerusalem
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Verify locally in Actions, collect a shadow candidate, or publish with approval
+        type: choice
+        options: [verify, shadow, publish]
+        default: verify
+      only:
+        description: Optional comma-separated retailer GLNs for targeted recovery
+        type: string
+      slot:
+        description: Optional Israel-local slot (YYYYMMDDHH:MM) for watchdog recovery
+        type: string
+
 permissions: {}
 concurrency:
   group: publish-prices
   cancel-in-progress: false
+
 jobs:
-  refresh:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 35
-    permissions:
-      contents: read
+    permissions: {contents: read}
     outputs:
-      partial: ${{ steps.build.outputs.partial }}
       revision: ${{ steps.build.outputs.revision }}
     steps:
       - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Test reliability
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'verify'
+        run: |
+          python -m pip install -q pytest
+          python -m pytest -q
+      - name: Build and verify candidate
+        id: build
+        if: inputs.mode != 'verify'
+        env:
+          ONLY: ${{ inputs.only }}
+          SLOT: ${{ inputs.slot }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          args=(--run-id "$GITHUB_RUN_ID" --only "$ONLY" --slot "$SLOT")
+          if [[ "$EVENT_SCHEDULE" == '17 9 * * *' ]]; then args+=(--schedule 09:17); fi
+          python build_feed.py "${args[@]}"
+          if [[ -f site/publication.json ]]; then
+            echo "revision=$(jq -r .revision site/publication.json)" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.mode != 'verify'
         with:
-          persist-credentials: false
-      - id: build
-        run: python3 build_feed.py
-      - name: Refresh national directory and fallback prices
-        run: python3 national_feed.py
+          name: ashkelon-operations-${{ github.run_attempt }}
+          path: operations.json
+          retention-days: 3
+          if-no-files-found: ignore
       - uses: actions/upload-pages-artifact@v3
-        with:
-          path: site
-          retention-days: 1
+        if: steps.build.outputs.revision != '' && (github.event_name == 'schedule' || inputs.mode == 'publish') && vars.MEZOL_PAGES_ENABLED == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        with: {path: site, retention-days: 1}
+
   publish:
-    needs: refresh
+    needs: build
+    if: needs.build.outputs.revision != '' && (github.event_name == 'schedule' || inputs.mode == 'publish') && vars.MEZOL_PAGES_ENABLED == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    permissions: {pages: write, id-token: write}
+    environment: {name: github-pages, url: "${{ steps.deploy.outputs.page_url }}"}
     steps:
-      - id: deployment
-        uses: actions/deploy-pages@v4
-      - name: Check public revision
+      - uses: actions/deploy-pages@v4
+        id: deploy
+      - name: Verify the public publication
         env:
-          EXPECTED: ${{ needs.refresh.outputs.revision }}
+          EXPECTED: ${{ needs.build.outputs.revision }}
         run: |
+          set -o pipefail
           for try in {1..10}; do
-            actual=$(curl -fsS --max-time 15 "https://meniviner.github.io/mezol-ashkelon-feed/latest.json?run=${GITHUB_RUN_ID}-${try}" | jq -r .sha256) || true
-            if [[ "$actual" == "$EXPECTED" ]]; then exit 0; fi
+            if curl -fsS --max-time 15 "https://meniviner.github.io/mezol-ashkelon-feed/publication.json?run=$GITHUB_RUN_ID-$try" |
+                jq -e --arg rev "$EXPECTED" --arg run "$GITHUB_RUN_ID" '.revision == $rev and .run_id == $run' >/dev/null; then
+              if curl -fsS --max-time 15 "https://meniviner.github.io/mezol-ashkelon-feed/latest.json?run=$GITHUB_RUN_ID-$try" |
+                  jq -e --arg rev "$EXPECTED" '.sha256 == $rev' >/dev/null; then
+                exit 0
+              fi
+            fi
             sleep 6
           done
           exit 1
-      - name: Flag retailers that need another check
-        if: needs.refresh.outputs.partial == 'true'
-        run: exit 1
-  renew-schedule:
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    permissions:
-      actions: write
-    steps:
-      - name: Renew the active schedule at the beginning of each month
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          case "$(TZ=Asia/Jerusalem date +%d)" in
-            01|02) gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/prices.yml/enable" ;;
-          esac
